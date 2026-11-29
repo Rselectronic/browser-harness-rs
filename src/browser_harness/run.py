@@ -31,6 +31,7 @@ from .admin import (
 )
 from . import auth, recorder, telemetry
 from .helpers import *
+from .helpers import _cleanup_tabs_after_run
 
 HELP = """Browser Harness
 
@@ -403,7 +404,11 @@ def _run(args):
             print(f"browser-harness: {e}", file=sys.stderr)
             sys.exit(1)
     _install_helper_trace()
-    exec(code, globals())
+    try:
+        exec(code, globals())
+    finally:
+        # Close the tabs this run opened and is done with (see BH_TAB_CLEANUP).
+        _cleanup_tabs_after_run()
 
 
 if __name__ == "__main__":

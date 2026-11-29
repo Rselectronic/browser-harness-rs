@@ -45,6 +45,23 @@ PY
   invent a `Runtime.evaluate` scroll replacement or a cross-frame JS walker.
 - The normal local flow attaches to the running Chrome/Chromium CDP endpoint. No browser ids or local profile selection.
 
+## Tab Cleanup
+
+The harness closes the tabs it opens. Tabs the user or another daemon opened are never touched.
+
+- When a `browser-harness` run ends, every tab it opened is closed except the
+  attached one, which the next call keeps using. `BH_TAB_CLEANUP=all` closes
+  that one too, and `BH_TAB_CLEANUP=off` turns cleanup off.
+- A run that opens more than `BH_TAB_CAP` tabs (default 3) loses its least
+  recently used first, so a `new_tab()` loop never holds more than three at
+  once. Tabs left behind by runs that already exited close at the next `new_tab()`.
+- For a tab that must outlive that, use `new_tab(url, keep=True)` or
+  `keep_tab(tid)`, and `close_tab(tid)` it when you are done.
+- `owned_tabs()` lists the tabs the harness opened. `close_owned_tabs(keep_current=False)`
+  closes all of them right away.
+- Cleanup waits while another run is still using the same daemon, so parallel
+  runs never lose a tab mid-task. The last run to finish cleans up.
+
 ## Local Chrome
 
 If the daemon cannot connect, run diagnostics:

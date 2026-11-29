@@ -35,6 +35,10 @@ SOCK = ipc.sock_addr(NAME)
 LOG = str(ipc.log_path(NAME))
 PID = str(ipc.pid_path(NAME))
 BUF = 500
+# A client process that is still alive and spoke to this daemon within this
+# window counts as mid-run, so another run's tab sweep leaves the tabs alone.
+CLIENT_BUSY_SECONDS = 900.0
+TAB_CLEANUP_CDP_TIMEOUT = 5.0
 _MAC_PROFILES = (
     "Library/Application Support/Google/Chrome",
     "Library/Application Support/Google/Chrome Canary",
@@ -407,6 +411,37 @@ def is_reusable_new_tab_page(t):
     )
 
 
+def _pid_alive(pid):
+    """True when process `pid` still exists. Errs toward alive, because a wrong
+    "dead" lets a tab sweep close tabs a running script still needs."""
+    if sys.platform == "win32":
+        # os.kill(pid, 0) TERMINATES the process on Windows. Ask the kernel instead.
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 class _PatientCDPClient(CDPClient):
     """CDPClient whose local Chrome approval handshake has no deadline."""
 
@@ -463,6 +498,14 @@ class Daemon:
         # Serializes CDP-client rebuilds so concurrent handlers that all see the
         # same dropped websocket don't each spin up a fresh connection.
         self._reconnect_lock = asyncio.Lock()
+        # Tabs this daemon opened: targetId -> {"pid", "used", "keep"}. pid is the
+        # client process that asked for the tab (None for tabs the daemon made
+        # itself), used is when it was last opened or attached, keep exempts it
+        # from cleanup. Tab cleanup only ever closes these, so a tab the user or
+        # another daemon opened is never touched.
+        self.owned = {}
+        # Client pid -> monotonic time of its last request.
+        self.clients = {}
 
     async def attach_first_page(self, replaces_session=None, enable_domains=True):
         """Attach to a real page (or any page). Sets self.session. Returns attached target or None."""
@@ -493,6 +536,7 @@ class Daemon:
                             "Target.createTarget", {"url": "about:blank", "background": True}
                         ))["targetId"]
                         self.dedicated_target_id = tid
+                        self._own_tab(tid)
                         log(f"named daemon {NAME}: created dedicated tab ({tid})")
                         page = {"targetId": tid, "url": "about:blank", "type": "page"}
             tid = page["targetId"]
@@ -527,6 +571,7 @@ class Daemon:
             tid = (await self.cdp.send_raw(
                 "Target.createTarget", {"url": "about:blank", "background": True}
             ))["targetId"]
+            self._own_tab(tid)
             log(f"no real pages found, created about:blank ({tid})")
             pages = [{"targetId": tid, "url": "about:blank", "type": "page"}]
         self.session = (await self.cdp.send_raw(
@@ -715,7 +760,145 @@ class Daemon:
         self.stop = asyncio.Event()
         await self._connect_cdp()
 
+    # --- tab cleanup ---------------------------------------------------------
+    # Every tab the harness opens is recorded in self.owned. When a run ends, the
+    # client asks for a sweep that closes the ones it left behind, and new_tab()
+    # asks for a trim so a loop that opens tab after tab cannot pile them up.
+
+    def _own_tab(self, target_id, pid=None):
+        if target_id:
+            self.owned[target_id] = {"pid": pid, "used": time.monotonic(), "keep": False}
+
+    def _note_client(self, req):
+        """Remember which client process sent this request. Returns its pid."""
+        pid = req.get("pid")
+        if type(pid) is not int or pid <= 0:
+            return None
+        self.clients[pid] = time.monotonic()
+        return pid
+
+    def _note_tabs(self, req, resp, pid):
+        """Keep self.owned in step with tabs opened, closed and attached through us."""
+        if not isinstance(resp, dict) or "error" in resp:
+            return
+        meta = req.get("meta")
+        if meta == "set_session":
+            info = self.owned.get(req.get("target_id"))
+            if info is not None:
+                info["used"] = time.monotonic()
+            return
+        if meta:
+            return
+        method = req.get("method") or ""
+        if method == "Target.createTarget":
+            self._own_tab((resp.get("result") or {}).get("targetId"), pid)
+        elif method == "Target.closeTarget":
+            self.owned.pop((req.get("params") or {}).get("targetId"), None)
+        elif pid and not method.startswith("Target.") and not req.get("session_id"):
+            # A tab the daemon made for itself (dedicated or fallback) belongs to
+            # the first client that drives it, e.g. new_tab() reusing it while it
+            # is blank. Once that client exits, the tab counts as left over.
+            info = self.owned.get(self.target_id)
+            if info is not None and info["pid"] is None:
+                info["pid"] = pid
+
+    def _busy_client(self, pid):
+        """A live client, other than `pid`, that is still mid-run, or None."""
+        now = time.monotonic()
+        busy = None
+        for other, seen in list(self.clients.items()):
+            if now - seen > CLIENT_BUSY_SECONDS or not _pid_alive(other):
+                del self.clients[other]
+            elif other != pid and busy is None:
+                busy = other
+        return busy
+
+    async def _live_pages(self):
+        """Open page targets by id. Forgets owned tabs that no longer exist, i.e.
+        closed by the user or the page itself, or lost to a browser restart."""
+        asked = time.monotonic()
+        infos = (await asyncio.wait_for(
+            self.cdp.send_raw("Target.getTargets"), timeout=TAB_CLEANUP_CDP_TIMEOUT
+        ))["targetInfos"]
+        pages = {t["targetId"]: t for t in infos if t.get("type") == "page"}
+        # A tab another client opened while we waited is missing from this
+        # snapshot but very much alive, so only forget entries older than it.
+        for tid in [t for t, info in self.owned.items() if t not in pages and info["used"] < asked]:
+            del self.owned[tid]
+        return pages
+
+    async def _close_owned(self, target_ids):
+        closed = []
+        for tid in target_ids:
+            try:
+                await asyncio.wait_for(
+                    self.cdp.send_raw("Target.closeTarget", {"targetId": tid}),
+                    timeout=TAB_CLEANUP_CDP_TIMEOUT,
+                )
+            except Exception as e:
+                log(f"tab cleanup: close {tid}: {e}")
+                continue
+            self.owned.pop(tid, None)
+            if tid == self.dedicated_target_id:
+                self.dedicated_target_id = None
+            closed.append(tid)
+        return closed
+
+    async def sweep_tabs(self, pid=None, keep_current=True, final=False):
+        """Close every tab this daemon opened, except the attached one when
+        keep_current is set and tabs pinned with keep. Skipped while another
+        client is mid-run, since those tabs may still be in use; the last run
+        to finish sweeps for everyone. `final` marks the caller's run as over,
+        so two runs ending together do not each wait on the other."""
+        busy = self._busy_client(pid)
+        if final:
+            self.clients.pop(pid, None)
+        if busy is not None:
+            return {"closed": [], "kept": None, "skipped": f"client {busy} is still running"}
+        async with self._session_state_lock:
+            pages = await self._live_pages()
+            keeper = self.target_id if keep_current and self.target_id in pages else None
+            doomed = [t for t, info in self.owned.items() if t != keeper and not info["keep"]]
+            closed = await self._close_owned(doomed)
+        if closed:
+            log(f"tab cleanup: closed {len(closed)} tab(s), kept {keeper}")
+        return {"closed": closed, "kept": keeper}
+
+    async def trim_tabs(self, pid, cap, newest=None):
+        """Runs as client `pid` opens a tab. Closes tabs whose client has exited,
+        then the client's own least recently used tabs beyond `cap`. Never closes
+        `newest`, the attached tab, or kept tabs."""
+        if pid is None or type(cap) is not int or cap < 1:
+            return {"closed": []}
+        async with self._session_state_lock:
+            await self._live_pages()
+            spare = [
+                t for t, info in self.owned.items()
+                if t not in (newest, self.target_id) and not info["keep"]
+            ]
+            alive = {}
+            for t in spare:
+                other = self.owned[t]["pid"]
+                if other not in (None, pid) and other not in alive:
+                    alive[other] = _pid_alive(other)
+            orphans = [t for t in spare if alive.get(self.owned[t]["pid"]) is False]
+            mine = [t for t, info in self.owned.items() if info["pid"] == pid and not info["keep"]]
+            lru = sorted(
+                (t for t in spare if self.owned[t]["pid"] == pid),
+                key=lambda t: self.owned[t]["used"],
+            )[:max(len(mine) - cap, 0)]
+            closed = await self._close_owned(orphans + lru)
+        if closed:
+            log(f"tab cleanup: client {pid} opened a tab, closed {len(closed)} left over")
+        return {"closed": closed}
+
     async def handle(self, req):
+        pid = self._note_client(req)
+        resp = await self._handle(req, pid)
+        self._note_tabs(req, resp, pid)
+        return resp
+
+    async def _handle(self, req, pid=None):
         # Token guard for Windows TCP loopback: any local process can otherwise
         # connect and issue CDP commands. expected_token() is None on POSIX so
         # this check is a no-op there (AF_UNIX + chmod 600 is the boundary).
@@ -790,6 +973,36 @@ class Daemon:
             self._schedule_tab_marker(new_session)
             return {"session_id": new_session}
         if meta == "pending_dialog": return {"dialog": self.dialog}
+        if meta in ("tabs_sweep", "tabs_trim", "tabs_owned"):
+            if self._shutting_down:
+                return {"error": "daemon is shutting down"}
+            try:
+                if meta == "tabs_sweep":
+                    return await self.sweep_tabs(
+                        pid,
+                        keep_current=req.get("keep_current", True) is not False,
+                        final=req.get("final") is True,
+                    )
+                if meta == "tabs_trim":
+                    return await self.trim_tabs(pid, req.get("cap"), newest=req.get("target_id"))
+                pages = await self._live_pages()
+            except Exception as e:
+                return {"error": f"{meta}: {e}"}
+            return {"tabs": [
+                {
+                    "targetId": tid,
+                    "url": pages[tid].get("url", ""),
+                    "title": pages[tid].get("title", ""),
+                    "keep": info["keep"],
+                    "attached": tid == self.target_id,
+                }
+                for tid, info in self.owned.items()
+            ]}
+        if meta == "tab_keep":
+            info = self.owned.get(req.get("target_id"))
+            if info is not None:
+                info["keep"] = req.get("keep", True) is not False
+            return {"owned": info is not None}
         if meta == "shutdown":
             # Flip the barrier synchronously with recovery registration, then
             # cancel/drain existing handlers. In particular, a CDP replay that

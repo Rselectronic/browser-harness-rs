@@ -845,3 +845,265 @@ def test_explicit_stale_session_is_not_redirected():
     assert d.cdp.calls == [
         ("Runtime.evaluate", {"expression": "1"}, "explicit-stale-session")
     ]
+
+
+# --- tab cleanup -----------------------------------------------------------
+
+
+class _TabsCDP(_AttachCDP):
+    """_AttachCDP whose closeTarget really removes the target."""
+
+    async def send_raw(self, method, params=None, session_id=None):
+        result = await super().send_raw(method, params, session_id)
+        if method == "Target.closeTarget":
+            self.targets = [t for t in self.targets if t["targetId"] != params["targetId"]]
+        return result
+
+
+def _page(tid, url="https://example.com/"):
+    return {"targetId": tid, "url": url, "title": tid, "type": "page"}
+
+
+_DEAD_PID = (1 << 31) - 2  # valid pid_t, never a running process in practice
+
+
+def _tabs_daemon(pages, owned=(), attached=None):
+    d = daemon.Daemon()
+    d.cdp = _TabsCDP([_page(t) for t in pages])
+    for i, (tid, pid) in enumerate(owned):
+        d._own_tab(tid, pid)
+        d.owned[tid]["used"] = float(i)  # creation order = age
+    d.target_id = attached
+    return d
+
+
+def test_tabs_created_through_the_daemon_are_owned_by_the_client_pid():
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP()
+
+    resp = asyncio.run(d.handle({
+        "method": "Target.createTarget",
+        "params": {"url": "about:blank", "background": True},
+        "pid": 4242,
+    }))
+
+    assert resp == {"result": {"targetId": "created-1"}}
+    assert d.owned["created-1"]["pid"] == 4242
+    assert d.owned["created-1"]["keep"] is False
+
+
+def test_closing_a_tab_through_the_daemon_forgets_it():
+    d = _tabs_daemon(["mine"], owned=[("mine", 1)])
+
+    asyncio.run(d.handle({"method": "Target.closeTarget", "params": {"targetId": "mine"}}))
+
+    assert "mine" not in d.owned
+
+
+def test_daemon_made_tabs_are_owned(monkeypatch):
+    """The named daemon's dedicated tab and the no-page fallback are harness tabs too."""
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    named = daemon.Daemon()
+    named.cdp = _AttachCDP([_page("user-tab")])
+    asyncio.run(named.attach_first_page())
+
+    monkeypatch.setattr(daemon, "NAME", "default")
+    fallback = daemon.Daemon()
+    fallback.cdp = _AttachCDP()
+    asyncio.run(fallback.attach_first_page())
+
+    assert set(named.owned) == {"created-1"}
+    assert set(fallback.owned) == {"created-1"}
+
+
+def test_sweep_keeps_the_attached_tab_and_never_touches_foreign_tabs():
+    d = _tabs_daemon(
+        ["user-tab", "old-run", "attached", "pinned"],
+        owned=[("old-run", _DEAD_PID), ("attached", _DEAD_PID), ("pinned", _DEAD_PID)],
+        attached="attached",
+    )
+    d.owned["pinned"]["keep"] = True
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "keep_current": True, "pid": os.getpid()}))
+
+    assert resp == {"closed": ["old-run"], "kept": "attached"}
+    assert d.cdp.closed == ["old-run"]
+    assert set(d.owned) == {"attached", "pinned"}
+
+
+def test_sweep_all_closes_the_attached_tab_too():
+    d = _tabs_daemon(["user-tab", "a", "b"], owned=[("a", None), ("b", None)], attached="b")
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "keep_current": False, "pid": os.getpid()}))
+
+    assert sorted(resp["closed"]) == ["a", "b"]
+    assert resp["kept"] is None
+    assert d.cdp.closed == ["a", "b"]
+    assert d.owned == {}
+
+
+def test_sweep_waits_while_another_client_is_mid_run():
+    """A second process still talking to this daemon may need the tabs."""
+    d = _tabs_daemon(["a", "b"], owned=[("a", None), ("b", None)], attached="b")
+    d.clients[os.getppid()] = daemon.time.monotonic()  # alive, seen just now
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "pid": os.getpid()}))
+
+    assert resp["closed"] == []
+    assert "still running" in resp["skipped"]
+    assert d.cdp.closed == []
+
+
+def test_sweep_ignores_exited_and_long_idle_clients():
+    d = _tabs_daemon(["a", "b"], owned=[("a", None), ("b", None)], attached="b")
+    d.clients[_DEAD_PID] = daemon.time.monotonic()
+    d.clients[os.getppid()] = daemon.time.monotonic() - daemon.CLIENT_BUSY_SECONDS - 1
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "pid": os.getpid()}))
+
+    assert resp == {"closed": ["a"], "kept": "b"}
+    assert set(d.clients) == {os.getpid()}
+
+
+def test_sweep_forgets_tabs_that_were_closed_elsewhere():
+    d = _tabs_daemon(["attached"], owned=[("gone", None), ("attached", None)], attached="attached")
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "pid": os.getpid()}))
+
+    assert resp == {"closed": [], "kept": "attached"}
+    assert d.cdp.closed == []
+    assert set(d.owned) == {"attached"}
+
+
+def test_sweep_drops_the_dedicated_tab_reference_when_it_closes_it():
+    d = _tabs_daemon(["dedicated", "work"], owned=[("dedicated", None), ("work", 7)], attached="work")
+    d.dedicated_target_id = "dedicated"
+
+    asyncio.run(d.handle({"meta": "tabs_sweep", "pid": os.getpid()}))
+
+    assert d.cdp.closed == ["dedicated"]
+    assert d.dedicated_target_id is None
+
+
+def test_trim_closes_the_clients_least_recently_used_tabs_only():
+    me, other = os.getpid(), os.getppid()  # other: a live, concurrent client
+    d = _tabs_daemon(
+        ["m1", "m2", "o1", "m3", "m4", "m5"],
+        owned=[("m1", me), ("m2", me), ("o1", other), ("m3", me), ("m4", me), ("m5", me)],
+        attached="m5",
+    )
+
+    resp = asyncio.run(d.handle({"meta": "tabs_trim", "cap": 3, "target_id": "m5", "pid": me}))
+
+    assert resp == {"closed": ["m1", "m2"]}
+    assert set(d.owned) == {"o1", "m3", "m4", "m5"}
+
+
+def test_trim_never_closes_the_newest_attached_or_kept_tabs():
+    me = os.getpid()
+    d = _tabs_daemon(
+        ["attached", "kept", "newest", "spare"],
+        owned=[("attached", me), ("kept", me), ("newest", me), ("spare", me)],
+        attached="attached",
+    )
+    d.owned["kept"]["keep"] = True
+
+    resp = asyncio.run(d.handle({"meta": "tabs_trim", "cap": 1, "target_id": "newest", "pid": me}))
+
+    assert resp == {"closed": ["spare"]}
+    assert set(d.owned) == {"attached", "kept", "newest"}
+
+
+def test_trim_needs_a_client_pid_and_a_positive_cap():
+    d = _tabs_daemon(["a", "b"], owned=[("a", None), ("b", None)])
+
+    assert asyncio.run(d.handle({"meta": "tabs_trim", "cap": 1})) == {"closed": []}
+    assert asyncio.run(d.handle({"meta": "tabs_trim", "cap": 0, "pid": os.getpid()})) == {"closed": []}
+    assert d.cdp.closed == []
+
+
+def test_attaching_to_an_owned_tab_marks_it_recently_used():
+    d = _tabs_daemon(["a"], owned=[("a", None)])
+
+    asyncio.run(d.handle({"meta": "set_session", "session_id": "s-a", "target_id": "a"}))
+
+    assert d.owned["a"]["used"] > 0.0
+
+
+def test_tab_keep_pins_and_releases_an_owned_tab():
+    d = _tabs_daemon(["a"], owned=[("a", None)])
+
+    assert asyncio.run(d.handle({"meta": "tab_keep", "target_id": "a"})) == {"owned": True}
+    assert d.owned["a"]["keep"] is True
+    asyncio.run(d.handle({"meta": "tab_keep", "target_id": "a", "keep": False}))
+    assert d.owned["a"]["keep"] is False
+    assert asyncio.run(d.handle({"meta": "tab_keep", "target_id": "user-tab"})) == {"owned": False}
+
+
+def test_tabs_owned_lists_only_live_harness_tabs():
+    d = _tabs_daemon(["user-tab", "a"], owned=[("a", None), ("gone", None)], attached="a")
+
+    resp = asyncio.run(d.handle({"meta": "tabs_owned"}))
+
+    assert resp == {"tabs": [
+        {"targetId": "a", "url": "https://example.com/", "title": "a", "keep": False, "attached": True},
+    ]}
+
+
+def test_pid_alive():
+    assert daemon._pid_alive(os.getpid()) is True
+    assert daemon._pid_alive(_DEAD_PID) is False
+
+
+def test_trim_closes_tabs_left_by_clients_that_exited():
+    """The previous run's leftover tab goes as soon as this run opens its own."""
+    me = os.getpid()
+    d = _tabs_daemon(
+        ["prev-run", "daemon-made", "live-other", "newest"],
+        owned=[("prev-run", _DEAD_PID), ("daemon-made", None), ("live-other", os.getppid()), ("newest", me)],
+        attached="newest",
+    )
+
+    resp = asyncio.run(d.handle({"meta": "tabs_trim", "cap": 3, "target_id": "newest", "pid": me}))
+
+    assert resp == {"closed": ["prev-run"]}
+    assert set(d.owned) == {"daemon-made", "live-other", "newest"}
+
+
+def test_first_client_to_drive_a_daemon_made_tab_owns_it():
+    d = _tabs_daemon(["dedicated"], owned=[("dedicated", None)], attached="dedicated")
+    d.session = "s-dedicated"
+
+    asyncio.run(d.handle({"method": "Target.getTargets", "params": {}, "pid": 11}))
+    assert d.owned["dedicated"]["pid"] is None  # browser-level call, not driving the tab
+    asyncio.run(d.handle({"method": "Page.navigate", "params": {"url": "x"}, "session_id": "s-other", "pid": 11}))
+    assert d.owned["dedicated"]["pid"] is None  # explicit session: some other target
+    asyncio.run(d.handle({"method": "Page.navigate", "params": {"url": "x"}, "pid": 11}))
+    assert d.owned["dedicated"]["pid"] == 11
+    asyncio.run(d.handle({"method": "Page.navigate", "params": {"url": "y"}, "pid": 22}))
+    assert d.owned["dedicated"]["pid"] == 11  # first driver keeps it
+
+
+def test_two_runs_ending_together_do_not_wait_on_each_other():
+    """Each final sweep marks its run done, so the second one to arrive sweeps."""
+    first, second = os.getpid(), os.getppid()  # both alive, both mid-sweep
+    d = _tabs_daemon(["a", "b"], owned=[("a", first), ("b", second)], attached="b")
+    d.clients[second] = daemon.time.monotonic()
+
+    r1 = asyncio.run(d.handle({"meta": "tabs_sweep", "final": True, "pid": first}))
+    r2 = asyncio.run(d.handle({"meta": "tabs_sweep", "final": True, "pid": second}))
+
+    assert r1["closed"] == [] and "still running" in r1["skipped"]
+    assert r2 == {"closed": ["a"], "kept": "b"}
+    assert d.clients == {}
+
+
+def test_a_tab_opened_during_the_snapshot_is_not_forgotten():
+    d = _tabs_daemon(["old"], owned=[("old", None)])
+    d.owned["fresh"] = {"pid": 5, "used": daemon.time.monotonic() + 60, "keep": False}
+
+    asyncio.run(d._live_pages())
+
+    assert set(d.owned) == {"old", "fresh"}

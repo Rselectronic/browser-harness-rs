@@ -71,7 +71,9 @@ def _send(req, response_timeout=DEFAULT_IPC_RESPONSE_TIMEOUT_SECONDS):
     try:
         c.settimeout(response_timeout)
         try:
-            r = ipc.request(c, token, req)
+            # pid tells the daemon which process opened a tab and which runs are
+            # still going, so tab cleanup never closes a tab another run needs.
+            r = ipc.request(c, token, {**req, "pid": os.getpid()})
         except TimeoutError as e:
             # Carry the detail on the exception itself. Raising the bare class
             # left str(exc) empty, so every caller that reported the error had
@@ -435,7 +437,14 @@ def switch_tab(target, activate=False):
     target_id = _target_id(target)
     # Unmark old tab. Horse emoji is a surrogate pair in JS UTF-16 strings (2 code units),
     # plus the trailing space = 3 code units, so slice(3) cleanly removes the prefix.
-    try: cdp("Runtime.evaluate", expression="if(document.title.startsWith('\U0001F434 '))document.title=document.title.slice(3)")
+    # Name the old session explicitly: if that tab is already closed, an implicit call
+    # sends the daemon into stale-session recovery, which opens a replacement tab
+    # just so we can switch away from it.
+    try:
+        old_session = _send({"meta": "session"}).get("session_id")
+        if old_session:
+            cdp("Runtime.evaluate", session_id=old_session,
+                expression="if(document.title.startsWith('\U0001F434 '))document.title=document.title.slice(3)")
     except Exception: pass
     if activate:
         activate_tab(target_id)
@@ -444,7 +453,14 @@ def switch_tab(target, activate=False):
     _mark_tab()
     return sid
 
-def new_tab(url="about:blank"):
+def new_tab(url="about:blank", keep=False):
+    """Open a background tab, attach to it, and return its target id.
+
+    The harness closes the tabs it opens once a run is done with them. When a
+    browser-harness run ends it closes all of them except the attached one, and
+    a run that opens more than BH_TAB_CAP tabs (default 3) loses its least
+    recently used first. keep=True exempts this tab from both (see keep_tab()).
+    """
     # Always create blank, then goto: passing url to createTarget races with
     # attach, so the brief about:blank is "complete" by the time the caller
     # polls and wait_for_load() returns before navigation actually starts.
@@ -459,11 +475,18 @@ def new_tab(url="about:blank"):
                 or cur_url.startswith(("chrome://newtab", "chrome://new-tab-page", "edge://newtab", "about:newtab"))
             ):
                 goto_url(url)
-                return cur.get("targetId") or cur.get("target_id")
+                tid = cur.get("targetId") or cur.get("target_id")
+                if keep:
+                    _quiet_keep(tid)
+                return tid
         except Exception:
             pass
     tid = cdp("Target.createTarget", url="about:blank", background=True)["targetId"]
     switch_tab(tid)
+    if keep:
+        _quiet_keep(tid)
+    else:
+        _trim_tabs(tid)
     if url != "about:blank":
         goto_url(url)
     return tid
@@ -475,6 +498,74 @@ def close_tab(target=None):
     if target_id is None:
         target_id = current_tab()["targetId"]
     cdp("Target.closeTarget", targetId=target_id)
+
+
+# --- tab cleanup ---
+# The daemon records every tab the harness opens. BH_TAB_CLEANUP picks what
+# happens to them when a run ends: unset keeps the attached tab for the next call
+# and closes the rest, "all" closes every one, "off" closes nothing and also
+# lifts BH_TAB_CAP. Tabs the user or another daemon opened are never touched.
+_DEFAULT_TAB_CAP = 3
+
+def _tab_cleanup_mode():
+    raw = os.environ.get("BH_TAB_CLEANUP", "").strip().lower()
+    if raw in {"0", "off", "false", "no", "none"}:
+        return "off"
+    return "all" if raw == "all" else "current"
+
+def _tab_cap():
+    if _tab_cleanup_mode() == "off":
+        return 0
+    raw = os.environ.get("BH_TAB_CAP", "").strip().lower()
+    if raw in {"0", "off", "none"}:
+        return 0
+    try:
+        return max(1, int(raw)) if raw else _DEFAULT_TAB_CAP
+    except ValueError:
+        return _DEFAULT_TAB_CAP
+
+def _trim_tabs(newest):
+    """Past BH_TAB_CAP tabs opened by this process, close its least recently used.
+    Best effort: a daemon that predates tab cleanup just says no."""
+    cap = _tab_cap()
+    if not cap:
+        return
+    try: _send({"meta": "tabs_trim", "cap": cap, "target_id": newest}, response_timeout=10.0)
+    except Exception: pass
+
+def _quiet_keep(target_id):
+    try: _send({"meta": "tab_keep", "target_id": target_id, "keep": True})
+    except Exception: pass
+
+def _cleanup_tabs_after_run():
+    """run.py calls this when a script ends. Never raises."""
+    mode = _tab_cleanup_mode()
+    if mode == "off":
+        return None
+    try:
+        return _send({"meta": "tabs_sweep", "keep_current": mode != "all", "final": True},
+                     response_timeout=15.0)
+    except Exception:
+        return None
+
+def keep_tab(target=None, keep=True):
+    """Stop the harness from closing a tab it opened; keep=False hands it back.
+    Defaults to the attached tab. Returns its target id."""
+    target_id = _target_id(target)
+    if target_id is None:
+        target_id = current_tab()["targetId"]
+    _send({"meta": "tab_keep", "target_id": target_id, "keep": bool(keep)})
+    return target_id
+
+def owned_tabs():
+    """Tabs the harness opened that are still open, each with keep/attached flags."""
+    return [{**t, "target_id": t["targetId"]} for t in _send({"meta": "tabs_owned"})["tabs"]]
+
+def close_owned_tabs(keep_current=True):
+    """Close every tab the harness opened, including the attached one when
+    keep_current=False. Kept tabs stay, and nothing closes while another run is
+    still using this daemon. Returns {"closed": [ids], "kept": id or None}."""
+    return _send({"meta": "tabs_sweep", "keep_current": bool(keep_current)}, response_timeout=15.0)
 
 
 def ensure_real_tab():

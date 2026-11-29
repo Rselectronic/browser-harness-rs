@@ -266,6 +266,12 @@ def _capture(d, helper, args=(), kwargs=None, duration=None):
     event = {"ts": round(time.time(), 3), "helper": helper}
     if duration is not None:
         event["duration"] = duration
+    if helper == "close_tab" and not _attached_tab_open(helpers):
+        # close_tab() closed the attached tab. Reading the page now would send the
+        # daemon into stale-session recovery, which opens a blank tab only to
+        # screenshot it. Log the action without a frame.
+        _append_event(d, event)
+        return
     try:
         event.update(helpers.js(_CTX_JS) or {})
     except Exception:
@@ -302,6 +308,18 @@ def _capture(d, helper, args=(), kwargs=None, duration=None):
         # `str(e) or ...` because an exception raised bare (no args) stringifies
         # to "", which would record a useless "SomeError: " and defeat the point.
         event["frame_error"] = f"{type(e).__name__}: {str(e) or 'no detail'}"[:200]
+    _append_event(d, event)
+
+
+def _attached_tab_open(helpers):
+    try:
+        helpers._send({"meta": "current_tab"})
+        return True
+    except Exception:
+        return False
+
+
+def _append_event(d, event):
     # Page-controlled strings (document.title etc.) can carry lone surrogates
     # in through CDP's \uDXXX escapes; they can't encode as UTF-8, and one
     # would kill the whole trace. Replace with U+FFFD — same medicine run.py

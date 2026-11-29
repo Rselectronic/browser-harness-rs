@@ -738,3 +738,183 @@ def test_js_keeps_base_exception_from_evaluation_when_detach_also_raises():
         KeyboardInterrupt, match="evaluation interrupted"
     ):
         helpers.js("7", target_id="iframe-target")
+
+
+# --- tab cleanup ---
+
+
+def test_send_tags_every_request_with_the_client_pid():
+    class FakeSocket:
+        def settimeout(self, value): pass
+        def close(self): pass
+
+    with patch("browser_harness.helpers.ipc.connect", return_value=(FakeSocket(), None)), \
+         patch("browser_harness.helpers.ipc.request", return_value={}) as request:
+        helpers._send({"meta": "ping"})
+
+    assert request.call_args.args[2] == {"meta": "ping", "pid": os.getpid()}
+
+
+def _tab_fakes(monkeypatch, session="session-old"):
+    calls = []
+
+    def fake_cdp(method, **kwargs):
+        calls.append((method, kwargs))
+        if method == "Target.createTarget":
+            return {"targetId": "target-new"}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "session-new"}
+        return {}
+
+    def fake_send(request, response_timeout=None):
+        calls.append(("ipc", request))
+        return {"session_id": session} if request.get("meta") == "session" else {}
+
+    monkeypatch.setattr(helpers, "cdp", fake_cdp)
+    monkeypatch.setattr(helpers, "_send", fake_send)
+    monkeypatch.setattr(helpers, "_mark_tab", lambda: None)
+    monkeypatch.delenv("BH_TAB_CAP", raising=False)
+    monkeypatch.delenv("BH_TAB_CLEANUP", raising=False)
+    return calls
+
+
+def _metas(calls, name):
+    return [req for kind, req in calls if kind == "ipc" and req.get("meta") == name]
+
+
+def test_new_tab_trims_to_the_default_cap_once_attached(monkeypatch):
+    calls = _tab_fakes(monkeypatch)
+
+    helpers.new_tab()
+
+    assert _metas(calls, "tabs_trim") == [{"meta": "tabs_trim", "cap": 3, "target_id": "target-new"}]
+    kinds = [c[0] if c[0] != "ipc" else c[1]["meta"] for c in calls]
+    assert kinds.index("set_session") < kinds.index("tabs_trim")
+
+
+@pytest.mark.parametrize("env,cap", [
+    ({"BH_TAB_CAP": "1"}, 1),
+    ({"BH_TAB_CAP": "12"}, 12),
+    ({"BH_TAB_CAP": "junk"}, 3),
+    ({"BH_TAB_CAP": "0"}, None),
+    ({"BH_TAB_CAP": "off"}, None),
+    ({"BH_TAB_CLEANUP": "off"}, None),
+])
+def test_new_tab_cap_follows_env(monkeypatch, env, cap):
+    calls = _tab_fakes(monkeypatch)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    helpers.new_tab()
+
+    trims = _metas(calls, "tabs_trim")
+    assert [t["cap"] for t in trims] == ([cap] if cap else [])
+
+
+def test_new_tab_keep_pins_the_tab_instead_of_trimming(monkeypatch):
+    calls = _tab_fakes(monkeypatch)
+
+    helpers.new_tab(keep=True)
+
+    assert _metas(calls, "tabs_trim") == []
+    assert _metas(calls, "tab_keep") == [{"meta": "tab_keep", "target_id": "target-new", "keep": True}]
+
+
+def test_new_tab_keep_pins_a_reused_blank_tab(monkeypatch):
+    calls = _tab_fakes(monkeypatch)
+    monkeypatch.setattr(helpers, "current_tab", lambda: {"targetId": "blank-tab", "url": "about:blank"})
+    monkeypatch.setattr(helpers, "goto_url", lambda url: calls.append(("goto_url", url)))
+
+    assert helpers.new_tab("https://example.com", keep=True) == "blank-tab"
+    assert _metas(calls, "tab_keep") == [{"meta": "tab_keep", "target_id": "blank-tab", "keep": True}]
+
+
+def test_new_tab_survives_a_daemon_without_tab_cleanup(monkeypatch):
+    calls = _tab_fakes(monkeypatch)
+
+    def old_daemon_send(request, response_timeout=None):
+        calls.append(("ipc", request))
+        if request.get("meta") in ("tabs_trim", "tab_keep"):
+            raise RuntimeError("'method'")
+        return {}
+
+    monkeypatch.setattr(helpers, "_send", old_daemon_send)
+
+    assert helpers.new_tab() == "target-new"
+    assert helpers.new_tab(keep=True) == "target-new"
+
+
+def test_switch_tab_unmarks_the_old_tab_on_its_own_session(monkeypatch):
+    """A closed old tab must fail the unmark, not trigger stale-session recovery."""
+    calls = _tab_fakes(monkeypatch, session="session-old")
+
+    helpers.switch_tab("target-new")
+
+    unmark = [kw for m, kw in calls if m == "Runtime.evaluate"]
+    assert len(unmark) == 1 and unmark[0]["session_id"] == "session-old"
+
+
+def test_switch_tab_skips_the_unmark_when_nothing_is_attached(monkeypatch):
+    calls = _tab_fakes(monkeypatch, session=None)
+
+    assert helpers.switch_tab("target-new") == "session-new"
+    assert not any(m == "Runtime.evaluate" for m, _ in calls)
+
+
+@pytest.mark.parametrize("value,keep_current", [(None, True), ("", True), ("all", False), ("ALL", False)])
+def test_cleanup_after_run_sweeps_per_mode(monkeypatch, value, keep_current):
+    sent = []
+    monkeypatch.setattr(helpers, "_send", lambda req, response_timeout=None: sent.append(req) or {"closed": []})
+    if value is None:
+        monkeypatch.delenv("BH_TAB_CLEANUP", raising=False)
+    else:
+        monkeypatch.setenv("BH_TAB_CLEANUP", value)
+
+    helpers._cleanup_tabs_after_run()
+
+    assert sent == [{"meta": "tabs_sweep", "keep_current": keep_current, "final": True}]
+
+
+@pytest.mark.parametrize("value", ["off", "0", "false", "no"])
+def test_cleanup_after_run_can_be_turned_off(monkeypatch, value):
+    sent = []
+    monkeypatch.setattr(helpers, "_send", lambda req, response_timeout=None: sent.append(req))
+    monkeypatch.setenv("BH_TAB_CLEANUP", value)
+
+    assert helpers._cleanup_tabs_after_run() is None
+    assert sent == []
+
+
+def test_cleanup_after_run_never_raises(monkeypatch):
+    def broken(req, response_timeout=None):
+        raise FileNotFoundError("no daemon socket")
+
+    monkeypatch.setattr(helpers, "_send", broken)
+    monkeypatch.delenv("BH_TAB_CLEANUP", raising=False)
+
+    assert helpers._cleanup_tabs_after_run() is None
+
+
+def test_keep_owned_and_close_owned_tab_helpers(monkeypatch):
+    sent = []
+
+    def fake_send(req, response_timeout=None):
+        sent.append(req)
+        if req["meta"] == "tabs_owned":
+            return {"tabs": [{"targetId": "t1", "url": "u", "title": "x", "keep": False, "attached": True}]}
+        if req["meta"] == "current_tab":
+            return {"targetId": "t1", "url": "u", "title": "x"}
+        return {"closed": ["t2"], "kept": "t1"}
+
+    monkeypatch.setattr(helpers, "_send", fake_send)
+
+    assert helpers.keep_tab() == "t1"
+    assert helpers.keep_tab({"targetId": "t9"}, keep=False) == "t9"
+    assert helpers.owned_tabs()[0]["target_id"] == "t1"
+    assert helpers.close_owned_tabs(keep_current=False) == {"closed": ["t2"], "kept": "t1"}
+    assert [r for r in sent if r["meta"] != "current_tab"] == [
+        {"meta": "tab_keep", "target_id": "t1", "keep": True},
+        {"meta": "tab_keep", "target_id": "t9", "keep": False},
+        {"meta": "tabs_owned"},
+        {"meta": "tabs_sweep", "keep_current": False},
+    ]

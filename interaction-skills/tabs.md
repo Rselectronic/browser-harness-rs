@@ -14,6 +14,17 @@ print(current_tab())
 print(page_info())
 ```
 
+The harness closes the tabs it opens (SKILL.md, "Tab Cleanup"): at the end of a
+run, all but the attached one, and past `BH_TAB_CAP` tabs per run the least
+recently used. Hold one past that with `new_tab(url, keep=True)` or `keep_tab(tid)`:
+
+```python
+tid = new_tab("https://example.com", keep=True)   # survives cleanup
+print(owned_tabs())                                 # tabs the harness opened
+close_tab(tid)                                      # done with it
+close_owned_tabs(keep_current=False)                # close everything it opened now
+```
+
 What CDP is good at:
 - attach to a tab
 - open a tab

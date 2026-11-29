@@ -19,6 +19,9 @@ def _isolate_browser_env(monkeypatch):
     clean slate; tests that need a var set it themselves."""
     for var in ("BROWSER_USE_API_KEY", "BU_AUTOSPAWN", "BU_CDP_URL", "BU_CDP_WS"):
         monkeypatch.delenv(var, raising=False)
+    # Every script run ends with a tab sweep over the daemon's IPC socket. Keep
+    # tests off whatever real daemon is listening on this machine.
+    monkeypatch.setattr(run, "_cleanup_tabs_after_run", lambda: None)
 
 
 def test_stdin_executes_code():
@@ -290,3 +293,41 @@ def test_cli_doctor_rejects_unknown_flags():
             run.main()
     assert ei.value.code == 2
     assert "usage" in err.getvalue().lower()
+
+
+def _run_script(code):
+    with patch.object(sys, "argv", ["browser-harness"]), \
+         patch("browser_harness.run.ensure_daemon"), \
+         patch("browser_harness.run.print_update_banner"), \
+         patch("sys.stdin", StringIO(code)), \
+         patch("sys.stdout", StringIO()):
+        run.main()
+
+
+@pytest.mark.parametrize("code,raises", [
+    ("x = 1", None),
+    ("raise ValueError('boom')", ValueError),
+    ("raise SystemExit(3)", SystemExit),
+])
+def test_script_run_ends_with_a_tab_sweep(monkeypatch, code, raises):
+    """Tabs a run opened get cleaned up however the script ends."""
+    swept = []
+    monkeypatch.setattr(run, "_cleanup_tabs_after_run", lambda: swept.append(True))
+
+    if raises:
+        with pytest.raises(raises):
+            _run_script(code)
+    else:
+        _run_script(code)
+
+    assert swept == [True]
+
+
+def test_non_script_commands_do_not_sweep_tabs(monkeypatch):
+    swept = []
+    monkeypatch.setattr(run, "_cleanup_tabs_after_run", lambda: swept.append(True))
+
+    with patch.object(sys, "argv", ["browser-harness", "--version"]), patch("sys.stdout", StringIO()):
+        run.main()
+
+    assert swept == []

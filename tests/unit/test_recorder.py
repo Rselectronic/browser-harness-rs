@@ -94,3 +94,22 @@ def test_frame_error_stays_useful_for_a_message_less_exception(tmp_path, monkeyp
     recorder._capture(tmp_path, "click_at_xy", (10, 20), {})
 
     assert _events(tmp_path)[0]["frame_error"] == "RuntimeError: no detail"
+
+
+def test_close_tab_of_the_attached_tab_is_logged_without_touching_the_page(tmp_path, monkeypatch):
+    """Reading a closed tab would make the daemon open a blank one to screenshot."""
+    from browser_harness import helpers
+    touched = []
+
+    def gone(req, response_timeout=None):
+        raise RuntimeError("cdp_disconnected")
+
+    monkeypatch.setattr(helpers, "_send", gone)
+    monkeypatch.setattr(helpers, "js", lambda *a, **k: touched.append("js"))
+    monkeypatch.setattr(helpers, "cdp", lambda *a, **k: touched.append("cdp"))
+
+    recorder._capture(tmp_path, "close_tab")
+
+    assert touched == []
+    events = (tmp_path / "events.jsonl").read_text().splitlines()
+    assert len(events) == 1 and '"helper": "close_tab"' in events[0]
