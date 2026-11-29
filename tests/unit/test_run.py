@@ -1,10 +1,27 @@
 import sys
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from browser_harness import run
+
+
+@pytest.fixture(autouse=True)
+def _isolate_browser_env(monkeypatch):
+    """run.main()'s cloud-bootstrap guard reads process env directly
+    (BROWSER_USE_API_KEY, BU_AUTOSPAWN, BU_CDP_URL, BU_CDP_WS). A dev box or CI
+    runner that exports any of these leaks it into every test — e.g. an ambient
+    BU_CDP_URL (a running local Chrome debug endpoint) makes
+    _explicit_cdp_configured() true and silently blocks the bootstrap these
+    tests assert on, and an ambient BU_AUTOSPAWN + key would fire the real
+    start_remote_daemon in tests that don't mock it. Start every test from a
+    clean slate; tests that need a var set it themselves."""
+    for var in ("BROWSER_USE_API_KEY", "BU_AUTOSPAWN", "BU_CDP_URL", "BU_CDP_WS"):
+        monkeypatch.delenv(var, raising=False)
+    # Every script run ends with a tab sweep over the daemon's IPC socket. Keep
+    # tests off whatever real daemon is listening on this machine.
+    monkeypatch.setattr(run, "_cleanup_tabs_after_run", lambda: None)
 
 
 def test_stdin_executes_code():
@@ -19,6 +36,19 @@ def test_stdin_executes_code():
         run.main()
 
     assert stdout.getvalue().strip() == "hello from stdin"
+
+
+def test_require_existing_daemon_never_auto_starts(monkeypatch):
+    monkeypatch.setenv("BH_REQUIRE_EXISTING_DAEMON", "1")
+    with patch.object(sys, "argv", ["browser-harness"]), \
+         patch("sys.stdin", StringIO("x = 1")), \
+         patch("browser_harness.run.require_existing_daemon") as mock_require, \
+         patch("browser_harness.run.ensure_daemon") as mock_ensure, \
+         patch("browser_harness.run.print_update_banner"):
+        run.main()
+
+    mock_require.assert_called_once_with()
+    mock_ensure.assert_not_called()
 
 
 def test_c_flag_is_rejected():
@@ -127,6 +157,21 @@ def test_empty_bu_cdp_url_does_not_block_bootstrap(monkeypatch):
     mock_start.assert_called_once()
 
 
+def test_bad_stored_cloud_auth_does_not_bootstrap_or_crash(monkeypatch):
+    monkeypatch.setenv("BU_AUTOSPAWN", "1")
+    with patch.object(sys, "argv", ["browser-harness"]), \
+         patch("sys.stdin", StringIO("x = 1")), \
+         patch("browser_harness.run.daemon_alive", return_value=False), \
+         patch("browser_harness.run._local_chrome_listening", return_value=False), \
+         patch("browser_harness.run.auth.get_browser_use_api_key", side_effect=run.auth.AuthError("auth file is not valid JSON")), \
+         patch("browser_harness.run.start_remote_daemon") as mock_start, \
+         patch("browser_harness.run.ensure_daemon"), \
+         patch("browser_harness.run.print_update_banner"):
+        run.main()
+
+    mock_start.assert_not_called()
+
+
 def test_both_bu_cdp_url_and_bu_cdp_ws_set_blocks_bootstrap(monkeypatch):
     """When the caller has BOTH endpoints configured (e.g. a parent agent that probes
     BU_CDP_URL first and falls back to a known BU_CDP_WS), bootstrap must still defer
@@ -213,12 +258,23 @@ def test_explicit_cdp_configured_helper_falsy(monkeypatch):
 
 def test_local_chrome_listening_rejects_non_chrome():
     """A bare TCP listener on 9222/9223 must not fool the probe — only a real
-    /json/version response counts as Chrome."""
+    /json/version response with a DevTools WebSocket counts as Chrome."""
     with patch("browser_harness.run.urllib.request.urlopen", side_effect=OSError):
         assert run._local_chrome_listening() is False
-    with patch("browser_harness.run.urllib.request.urlopen") as mock_open:
+    for payload in (b"not JSON", b"{}", b"[]", b'{"webSocketDebuggerUrl": ""}', b'{"webSocketDebuggerUrl": 1}'):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = payload
+        with patch("browser_harness.run.urllib.request.urlopen", return_value=response) as mock_open:
+            assert run._local_chrome_listening() is False
+        assert mock_open.call_count == 2
+
+
+def test_local_chrome_listening_accepts_devtools_response():
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = b'{"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/x"}'
+    with patch("browser_harness.run.urllib.request.urlopen", return_value=response) as mock_open:
         assert run._local_chrome_listening() is True
-        mock_open.assert_called_once()
+    mock_open.assert_called_once()
 
 
 def test_cli_doctor_fix_snap_invokes_guide():
@@ -238,3 +294,40 @@ def test_cli_doctor_rejects_unknown_flags():
     assert ei.value.code == 2
     assert "usage" in err.getvalue().lower()
 
+
+def _run_script(code):
+    with patch.object(sys, "argv", ["browser-harness"]), \
+         patch("browser_harness.run.ensure_daemon"), \
+         patch("browser_harness.run.print_update_banner"), \
+         patch("sys.stdin", StringIO(code)), \
+         patch("sys.stdout", StringIO()):
+        run.main()
+
+
+@pytest.mark.parametrize("code,raises", [
+    ("x = 1", None),
+    ("raise ValueError('boom')", ValueError),
+    ("raise SystemExit(3)", SystemExit),
+])
+def test_script_run_ends_with_a_tab_sweep(monkeypatch, code, raises):
+    """Tabs a run opened get cleaned up however the script ends."""
+    swept = []
+    monkeypatch.setattr(run, "_cleanup_tabs_after_run", lambda: swept.append(True))
+
+    if raises:
+        with pytest.raises(raises):
+            _run_script(code)
+    else:
+        _run_script(code)
+
+    assert swept == [True]
+
+
+def test_non_script_commands_do_not_sweep_tabs(monkeypatch):
+    swept = []
+    monkeypatch.setattr(run, "_cleanup_tabs_after_run", lambda: swept.append(True))
+
+    with patch.object(sys, "argv", ["browser-harness", "--version"]), patch("sys.stdout", StringIO()):
+        run.main()
+
+    assert swept == []

@@ -1,6 +1,78 @@
 import asyncio
+import os
+
+import pytest
 
 from browser_harness import daemon
+
+
+def test_publish_own_pid_never_truncates_parent_record(tmp_path, monkeypatch):
+    pid_file = tmp_path / "daemon.pid"
+    pid_file.write_text('{"pid":4321,"started":"process start with spaces"}')
+    real_replace = os.replace
+    observed = []
+
+    def replace(src, dst):
+        observed.append(pid_file.read_text())
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    daemon._publish_own_pid(pid_file, pid=4321)
+
+    expected = '{"pid":4321,"started":"process start with spaces"}'
+    assert observed == [expected]
+    assert pid_file.read_text() == expected
+
+
+@pytest.mark.parametrize(
+    ("url", "label"),
+    [
+        (
+            "ws://openclaw-internal:secret@127.0.0.1:18792/devtools/browser/id?token=x",
+            "ws://127.0.0.1:18792",
+        ),
+        ("wss://provider.example/session/private-id?token=secret", "wss://provider.example"),
+        ("wss://[::1]:9222/devtools/browser/id", "wss://[::1]:9222"),
+        ("not-a-url", "<redacted-cdp-endpoint>"),
+    ],
+)
+def test_safe_connection_label_removes_credentials_paths_and_queries(url, label):
+    assert daemon._safe_connection_label(url) == label
+
+
+def test_remote_stop_retries_and_succeeds(monkeypatch):
+    attempts = []
+    monkeypatch.setattr(daemon, "REMOTE_ID", "browser-1")
+    monkeypatch.setattr(daemon, "_REMOTE_STOPPED", False)
+    monkeypatch.setattr(daemon.auth, "get_browser_use_api_key", lambda: "key")
+    monkeypatch.setattr(daemon.time, "sleep", lambda _seconds: None)
+
+    def urlopen(_request, timeout):
+        attempts.append(timeout)
+        if len(attempts) < 3:
+            raise OSError("temporary")
+        return type("Response", (), {"read": lambda self: b""})()
+
+    monkeypatch.setattr(daemon.urllib.request, "urlopen", urlopen)
+
+    assert daemon.stop_remote(strict=True) is True
+    assert attempts == [15, 15, 15]
+    assert daemon._REMOTE_STOPPED is True
+
+
+def test_shutdown_keeps_daemon_alive_when_cloud_stop_fails(monkeypatch):
+    d = daemon.Daemon()
+    d.stop = asyncio.Event()
+    monkeypatch.setattr(
+        daemon,
+        "stop_remote",
+        lambda strict=False: (_ for _ in ()).throw(RuntimeError("billing stop failed")),
+    )
+
+    response = asyncio.run(d.handle({"meta": "shutdown"}))
+
+    assert response == {"error": "billing stop failed"}
+    assert d.stop.is_set() is False
 
 
 class _FakeCDP:
@@ -19,6 +91,58 @@ def _fresh_daemon():
     d = daemon.Daemon()
     d.cdp = _FakeCDP()
     return d
+
+
+@pytest.mark.parametrize("value", ["0", "false", "NO", "off"])
+def test_tab_marker_can_be_disabled_before_set_session_schedules_it(monkeypatch, value):
+    monkeypatch.setenv("BH_TAB_MARKER", value)
+    d = _fresh_daemon()
+
+    async def run():
+        await d.handle({
+            "meta": "set_session",
+            "session_id": "session-without-marker",
+            "target_id": "target-without-marker",
+        })
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+    assert not [call for call in d.cdp.calls if call[0] == "Runtime.evaluate"]
+
+
+def test_tab_marker_stays_enabled_by_default(monkeypatch):
+    monkeypatch.delenv("BH_TAB_MARKER", raising=False)
+    d = _fresh_daemon()
+
+    async def run():
+        await d.handle({
+            "meta": "set_session",
+            "session_id": "session-with-marker",
+            "target_id": "target-with-marker",
+        })
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+    assert [call for call in d.cdp.calls if call[0] == "Runtime.evaluate"] == [
+        (
+            "Runtime.evaluate",
+            {"expression": daemon.TAB_MARKER_JS},
+            "session-with-marker",
+        )
+    ]
+
+
+@pytest.mark.parametrize("value", ["0", "false", "NO", "off"])
+def test_tab_marker_disabled_on_page_load_events(monkeypatch, value):
+    monkeypatch.setenv("BH_TAB_MARKER", value)
+    d = _fresh_daemon()
+    d.session = "loaded-session"
+
+    d._record_event("Page.loadEventFired", {}, "loaded-session")
+
+    assert not [call for call in d.cdp.calls if call[0] == "Runtime.evaluate"]
 
 
 def test_set_session_enables_all_four_default_domains_on_new_session():
@@ -293,3 +417,693 @@ def test_current_tab_meta_returns_not_attached_when_no_target_id():
     assert result == {"error": "not_attached"}
     # No CDP call should have been issued.
     assert d.cdp.calls == []
+
+
+class _AttachCDP(_FakeCDP):
+    """FakeCDP with realistic responses for the attach flow."""
+
+    def __init__(self, targets=None, fail_method=None):
+        super().__init__()
+        self.targets = targets or []
+        self.created = 0
+        self.closed = []
+        self.fail_method = fail_method
+
+    async def send_raw(self, method, params=None, session_id=None):
+        self.calls.append((method, params, session_id))
+        if method == self.fail_method:
+            raise RuntimeError(f"simulated {method} failure")
+        if method == "Target.getTargets":
+            return {"targetInfos": self.targets}
+        if method == "Target.createTarget":
+            self.created += 1
+            tid = f"created-{self.created}"
+            self.targets.append({"targetId": tid, "url": "about:blank", "type": "page"})
+            return {"targetId": tid}
+        if method == "Target.attachToTarget":
+            return {"sessionId": f"session-for-{params['targetId']}"}
+        if method == "Target.closeTarget":
+            self.closed.append(params["targetId"])
+        return {}
+
+
+def test_named_daemon_creates_dedicated_tab(monkeypatch):
+    """Named local/CDP daemons must not fight over the first existing tab."""
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    existing = [{"targetId": "someone-elses-tab", "url": "https://example.com/", "type": "page"}]
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP(existing)
+
+    page = asyncio.run(d.attach_first_page())
+
+    assert page["targetId"] == "created-1"
+    assert d.target_id == "created-1"
+    assert d.dedicated_target_id == "created-1"
+    assert d.session == "session-for-created-1"
+    attach_calls = [p for (m, p, _s) in d.cdp.calls if m == "Target.attachToTarget"]
+    assert attach_calls == [{"targetId": "created-1", "flatten": True}]
+    create_calls = [p for (m, p, _s) in d.cdp.calls if m == "Target.createTarget"]
+    assert create_calls == [{"url": "about:blank", "background": True}]
+    enabled = {m for (m, _p, s) in d.cdp.calls if s == d.session and m.endswith(".enable")}
+    assert enabled == {"Page.enable", "DOM.enable", "Runtime.enable", "Network.enable"}
+
+
+def test_default_daemon_still_attaches_first_page(monkeypatch):
+    """The default daemon keeps reusing the user's first real page."""
+    monkeypatch.setattr(daemon, "NAME", "default")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    existing = [{"targetId": "user-tab", "url": "https://example.com/", "type": "page"}]
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP(existing)
+
+    page = asyncio.run(d.attach_first_page())
+
+    assert page["targetId"] == "user-tab"
+    assert d.dedicated_target_id is None
+    assert d.cdp.created == 0
+
+
+def test_default_daemon_creates_missing_page_in_background(monkeypatch):
+    """Fallback tabs must not steal the user's foreground Chrome tab."""
+    monkeypatch.setattr(daemon, "NAME", "default")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP()
+
+    page = asyncio.run(d.attach_first_page())
+
+    assert page["targetId"] == "created-1"
+    create_calls = [p for (m, p, _s) in d.cdp.calls if m == "Target.createTarget"]
+    assert create_calls == [{"url": "about:blank", "background": True}]
+
+
+def test_named_remote_daemon_keeps_first_page_attach(monkeypatch):
+    """A cloud browser is exclusive, so a named cloud daemon needs no extra tab."""
+    monkeypatch.setattr(daemon, "NAME", "r7k2")
+    monkeypatch.setattr(daemon, "REMOTE_ID", "remote-browser-id")
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cloud")
+    existing = [{"targetId": "cloud-blank", "url": "about:blank", "type": "page"}]
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP(existing)
+
+    page = asyncio.run(d.attach_first_page())
+
+    assert page["targetId"] == "cloud-blank"
+    assert d.dedicated_target_id is None
+    assert d.cdp.created == 0
+
+
+def test_named_reattach_reuses_dedicated_tab(monkeypatch):
+    """A stale CDP session should not replace a tab that still exists."""
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP()
+
+    asyncio.run(d.attach_first_page())
+    asyncio.run(d.attach_first_page())
+
+    assert d.cdp.created == 1
+    assert d.cdp.closed == []
+    assert d.target_id == "created-1"
+    assert d.dedicated_target_id == "created-1"
+
+
+def test_named_reattach_keeps_selected_tab_when_it_still_exists(monkeypatch):
+    """A deliberate switch_tab remains the active tab after session recovery."""
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP()
+
+    asyncio.run(d.attach_first_page())
+    d.cdp.targets.append({"targetId": "selected-tab", "url": "https://example.com", "type": "page"})
+    d.target_id = "selected-tab"
+    asyncio.run(d.attach_first_page())
+
+    assert d.cdp.created == 1
+    assert d.cdp.closed == []
+    assert d.target_id == "selected-tab"
+    assert d.dedicated_target_id == "created-1"
+    assert d.session == "session-for-selected-tab"
+
+
+def test_named_reattach_creates_replacement_only_when_tab_is_gone(monkeypatch):
+    """If the user closes the dedicated tab, the daemon creates one replacement."""
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP()
+
+    asyncio.run(d.attach_first_page())
+    d.cdp.targets = [t for t in d.cdp.targets if t["targetId"] != "created-1"]
+    asyncio.run(d.attach_first_page())
+
+    assert d.cdp.created == 2
+    assert d.cdp.closed == []
+    assert d.target_id == "created-2"
+    assert d.dedicated_target_id == "created-2"
+
+
+def test_concurrent_named_reattach_creates_one_replacement(monkeypatch):
+    """Concurrent recovery after a user closes the tab shares one replacement."""
+    class _ConcurrentAttachCDP(_AttachCDP):
+        def __init__(self):
+            super().__init__()
+            self.get_calls = 0
+            self.first_gets_done = asyncio.Event()
+
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.getTargets":
+                self.calls.append((method, params, session_id))
+                snapshot = list(self.targets)
+                self.get_calls += 1
+                if self.get_calls <= 2:
+                    if self.get_calls == 2:
+                        self.first_gets_done.set()
+                    await self.first_gets_done.wait()
+                return {"targetInfos": snapshot}
+            return await super().send_raw(method, params, session_id)
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _ConcurrentAttachCDP()
+        pages = await asyncio.gather(d.attach_first_page(), d.attach_first_page())
+        return d, pages
+
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    d, pages = asyncio.run(run())
+
+    assert [page["targetId"] for page in pages] == ["created-1", "created-1"]
+    assert d.cdp.created == 1
+    assert d.cdp.closed == []
+    assert d.target_id == "created-1"
+    assert d.dedicated_target_id == "created-1"
+
+
+def test_named_attach_failure_reuses_created_tab_on_retry(monkeypatch):
+    """A transient attach failure leaves the tab available for the next retry."""
+    class _FailOnceAttachCDP(_AttachCDP):
+        def __init__(self):
+            super().__init__()
+            self.fail_attach = True
+
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.attachToTarget" and self.fail_attach:
+                self.calls.append((method, params, session_id))
+                self.fail_attach = False
+                raise RuntimeError("simulated Target.attachToTarget failure")
+            return await super().send_raw(method, params, session_id)
+
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    d = daemon.Daemon()
+    d.cdp = _FailOnceAttachCDP()
+
+    with pytest.raises(RuntimeError, match="Target.attachToTarget"):
+        asyncio.run(d.attach_first_page())
+    page = asyncio.run(d.attach_first_page())
+
+    assert page["targetId"] == "created-1"
+    assert d.cdp.created == 1
+    assert d.cdp.closed == []
+    assert d.dedicated_target_id == "created-1"
+
+
+def test_named_local_attach_cleans_inspect_tabs_before_return(monkeypatch):
+    """The named-daemon early path must retain local inspect-tab cleanup."""
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "local")
+    monkeypatch.setattr(daemon, "harness_opened_inspect", lambda: True)
+    inspect = {"targetId": "inspect-tab", "url": "chrome://inspect/#remote-debugging", "type": "page"}
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP([inspect])
+
+    asyncio.run(d.attach_first_page())
+
+    methods = [method for method, _params, _session in d.cdp.calls]
+    assert methods.index("Target.closeTarget") < methods.index("Target.createTarget")
+    assert d.cdp.closed == ["inspect-tab"]
+
+
+def test_shutdown_closes_only_the_daemon_owned_tab(monkeypatch):
+    """Run cleanup closes the daemon-created tab without touching a user tab."""
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP()
+
+    async def start():
+        d.dedicated_target_id = "daemon-tab"
+        d.target_id = "user-selected-tab"
+        d.stop = asyncio.Event()
+        d.stop.set()
+
+    async def wait_forever(*_args):
+        await asyncio.Event().wait()
+
+    d.start = start
+    monkeypatch.setattr(daemon, "Daemon", lambda: d)
+    monkeypatch.setattr(daemon.ipc, "serve", wait_forever)
+    monkeypatch.setattr(daemon.ipc, "sock_addr", lambda _name: "test-socket")
+    monkeypatch.setattr(daemon.ipc, "cleanup_endpoint", lambda _name: None)
+    monkeypatch.setattr(daemon, "log", lambda _message: None)
+
+    asyncio.run(daemon.main())
+
+    assert d.cdp.closed == ["daemon-tab"]
+    assert d.dedicated_target_id is None
+    assert d.target_id == "user-selected-tab"
+
+
+def test_delayed_stale_request_follows_recovery_during_domain_enable(monkeypatch):
+    """Publish the replacement before post-attach domain setup can yield."""
+    class _RecoveryWindowCDP(_FakeCDP):
+        def __init__(self):
+            super().__init__()
+            self.slow_started = None
+            self.release_slow = None
+            self.enable_started = None
+            self.release_enables = None
+
+        async def send_raw(self, method, params=None, session_id=None):
+            self.calls.append((method, params, session_id))
+            if method == "Runtime.evaluate" and session_id == "stale-session":
+                if params["expression"] == "slow":
+                    self.slow_started.set()
+                    await self.release_slow.wait()
+                raise RuntimeError("Session with given id not found")
+            if method == "Target.getTargets":
+                return {"targetInfos": [
+                    {"targetId": "same-tab", "url": "https://example.com", "type": "page"}
+                ]}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "replacement-session"}
+            if method.endswith(".enable") and session_id == "replacement-session":
+                self.enable_started.set()
+                await self.release_enables.wait()
+                return {}
+            if method == "Runtime.evaluate" and session_id == "replacement-session":
+                return {"value": params["expression"]}
+            return {}
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _RecoveryWindowCDP()
+        d.cdp.slow_started = asyncio.Event()
+        d.cdp.release_slow = asyncio.Event()
+        d.cdp.enable_started = asyncio.Event()
+        d.cdp.release_enables = asyncio.Event()
+        d.session = "stale-session"
+        d.target_id = "same-tab"
+
+        slow = asyncio.create_task(d.handle({
+            "method": "Runtime.evaluate", "params": {"expression": "slow"}
+        }))
+        await d.cdp.slow_started.wait()
+        fast = asyncio.create_task(d.handle({
+            "method": "Runtime.evaluate", "params": {"expression": "fast"}
+        }))
+        await d.cdp.enable_started.wait()
+        # Recovery has attached but is still blocked enabling domains. The
+        # delayed request must already be able to find the replacement.
+        d.cdp.release_slow.set()
+        slow_result = await slow
+        d.cdp.release_enables.set()
+        return d, await fast, slow_result
+
+    monkeypatch.setattr(daemon, "NAME", "default")
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    d, fast, slow = asyncio.run(run())
+
+    assert fast == {"result": {"value": "fast"}}
+    assert slow == {"result": {"value": "slow"}}
+    assert d._session_replacements == {"stale-session": "replacement-session"}
+
+
+def test_tab_switch_waits_for_recovery_and_keeps_old_action_on_old_tab(monkeypatch):
+    """A switch during target discovery cannot redirect the recovered action."""
+    class _SwitchRaceCDP(_FakeCDP):
+        def __init__(self):
+            super().__init__()
+            self.discovery_started = None
+            self.release_discovery = None
+
+        async def send_raw(self, method, params=None, session_id=None):
+            self.calls.append((method, params, session_id))
+            if (
+                method == "Runtime.evaluate"
+                and params.get("expression") == "old-tab-action"
+                and session_id == "old-session"
+            ):
+                raise RuntimeError("Session with given id not found")
+            if method == "Target.getTargets":
+                self.discovery_started.set()
+                await self.release_discovery.wait()
+                return {"targetInfos": [
+                    {"targetId": "old-tab", "url": "https://example.com", "type": "page"}
+                ]}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "recovered-old-session"}
+            if (
+                method == "Runtime.evaluate"
+                and params.get("expression") == "old-tab-action"
+                and session_id == "recovered-old-session"
+            ):
+                return {"value": "old-tab-action"}
+            return {}
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _SwitchRaceCDP()
+        d.cdp.discovery_started = asyncio.Event()
+        d.cdp.release_discovery = asyncio.Event()
+        d.session = "old-session"
+        d.target_id = "old-tab"
+
+        request = asyncio.create_task(d.handle({
+            "method": "Runtime.evaluate",
+            "params": {"expression": "old-tab-action"},
+        }))
+        await d.cdp.discovery_started.wait()
+        switch = asyncio.create_task(d.handle({
+            "meta": "set_session",
+            "session_id": "new-session",
+            "target_id": "new-tab",
+        }))
+        await asyncio.sleep(0)  # let set_session wait on the recovery lock
+        d.cdp.release_discovery.set()
+        result, switch_result = await asyncio.gather(request, switch)
+        await asyncio.sleep(0)  # let the cosmetic marker task finish
+        return d, result, switch_result
+
+    monkeypatch.setattr(daemon, "NAME", "default")
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    d, result, switch_result = asyncio.run(run())
+
+    assert result == {"result": {"value": "old-tab-action"}}
+    assert switch_result == {"session_id": "new-session"}
+    assert d.session == "new-session"
+    assert d.target_id == "new-tab"
+    assert d._session_replacements == {"old-session": "recovered-old-session"}
+    redirected = [
+        (params, sid)
+        for method, params, sid in d.cdp.calls
+        if method == "Runtime.evaluate"
+        and params.get("expression") == "old-tab-action"
+        and sid == "new-session"
+    ]
+    assert redirected == []
+
+
+def test_explicit_stale_session_is_not_redirected():
+    """Explicit session requests retain their exact-session semantics."""
+    class _AlwaysStaleCDP(_FakeCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            self.calls.append((method, params, session_id))
+            raise RuntimeError("Session with given id not found")
+
+    d = daemon.Daemon()
+    d.cdp = _AlwaysStaleCDP()
+    d.session = "current-session"
+
+    result = asyncio.run(d.handle({
+        "method": "Runtime.evaluate",
+        "params": {"expression": "1"},
+        "session_id": "explicit-stale-session",
+    }))
+
+    assert result == {"error": "Session with given id not found"}
+    assert d.cdp.calls == [
+        ("Runtime.evaluate", {"expression": "1"}, "explicit-stale-session")
+    ]
+
+
+# --- tab cleanup -----------------------------------------------------------
+
+
+class _TabsCDP(_AttachCDP):
+    """_AttachCDP whose closeTarget really removes the target."""
+
+    async def send_raw(self, method, params=None, session_id=None):
+        result = await super().send_raw(method, params, session_id)
+        if method == "Target.closeTarget":
+            self.targets = [t for t in self.targets if t["targetId"] != params["targetId"]]
+        return result
+
+
+def _page(tid, url="https://example.com/"):
+    return {"targetId": tid, "url": url, "title": tid, "type": "page"}
+
+
+_DEAD_PID = (1 << 31) - 2  # valid pid_t, never a running process in practice
+
+
+def _tabs_daemon(pages, owned=(), attached=None):
+    d = daemon.Daemon()
+    d.cdp = _TabsCDP([_page(t) for t in pages])
+    for i, (tid, pid) in enumerate(owned):
+        d._own_tab(tid, pid)
+        d.owned[tid]["used"] = float(i)  # creation order = age
+    d.target_id = attached
+    return d
+
+
+def test_tabs_created_through_the_daemon_are_owned_by_the_client_pid():
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP()
+
+    resp = asyncio.run(d.handle({
+        "method": "Target.createTarget",
+        "params": {"url": "about:blank", "background": True},
+        "pid": 4242,
+    }))
+
+    assert resp == {"result": {"targetId": "created-1"}}
+    assert d.owned["created-1"]["pid"] == 4242
+    assert d.owned["created-1"]["keep"] is False
+
+
+def test_closing_a_tab_through_the_daemon_forgets_it():
+    d = _tabs_daemon(["mine"], owned=[("mine", 1)])
+
+    asyncio.run(d.handle({"method": "Target.closeTarget", "params": {"targetId": "mine"}}))
+
+    assert "mine" not in d.owned
+
+
+def test_daemon_made_tabs_are_owned(monkeypatch):
+    """The named daemon's dedicated tab and the no-page fallback are harness tabs too."""
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    named = daemon.Daemon()
+    named.cdp = _AttachCDP([_page("user-tab")])
+    asyncio.run(named.attach_first_page())
+
+    monkeypatch.setattr(daemon, "NAME", "default")
+    fallback = daemon.Daemon()
+    fallback.cdp = _AttachCDP()
+    asyncio.run(fallback.attach_first_page())
+
+    assert set(named.owned) == {"created-1"}
+    assert set(fallback.owned) == {"created-1"}
+
+
+def test_sweep_keeps_the_attached_tab_and_never_touches_foreign_tabs():
+    d = _tabs_daemon(
+        ["user-tab", "old-run", "attached", "pinned"],
+        owned=[("old-run", _DEAD_PID), ("attached", _DEAD_PID), ("pinned", _DEAD_PID)],
+        attached="attached",
+    )
+    d.owned["pinned"]["keep"] = True
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "keep_current": True, "pid": os.getpid()}))
+
+    assert resp == {"closed": ["old-run"], "kept": "attached"}
+    assert d.cdp.closed == ["old-run"]
+    assert set(d.owned) == {"attached", "pinned"}
+
+
+def test_sweep_all_closes_the_attached_tab_too():
+    d = _tabs_daemon(["user-tab", "a", "b"], owned=[("a", None), ("b", None)], attached="b")
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "keep_current": False, "pid": os.getpid()}))
+
+    assert sorted(resp["closed"]) == ["a", "b"]
+    assert resp["kept"] is None
+    assert d.cdp.closed == ["a", "b"]
+    assert d.owned == {}
+
+
+def test_sweep_waits_while_another_client_is_mid_run():
+    """A second process still talking to this daemon may need the tabs."""
+    d = _tabs_daemon(["a", "b"], owned=[("a", None), ("b", None)], attached="b")
+    d.clients[os.getppid()] = daemon.time.monotonic()  # alive, seen just now
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "pid": os.getpid()}))
+
+    assert resp["closed"] == []
+    assert "still running" in resp["skipped"]
+    assert d.cdp.closed == []
+
+
+def test_sweep_ignores_exited_and_long_idle_clients():
+    d = _tabs_daemon(["a", "b"], owned=[("a", None), ("b", None)], attached="b")
+    d.clients[_DEAD_PID] = daemon.time.monotonic()
+    d.clients[os.getppid()] = daemon.time.monotonic() - daemon.CLIENT_BUSY_SECONDS - 1
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "pid": os.getpid()}))
+
+    assert resp == {"closed": ["a"], "kept": "b"}
+    assert set(d.clients) == {os.getpid()}
+
+
+def test_sweep_forgets_tabs_that_were_closed_elsewhere():
+    d = _tabs_daemon(["attached"], owned=[("gone", None), ("attached", None)], attached="attached")
+
+    resp = asyncio.run(d.handle({"meta": "tabs_sweep", "pid": os.getpid()}))
+
+    assert resp == {"closed": [], "kept": "attached"}
+    assert d.cdp.closed == []
+    assert set(d.owned) == {"attached"}
+
+
+def test_sweep_drops_the_dedicated_tab_reference_when_it_closes_it():
+    d = _tabs_daemon(["dedicated", "work"], owned=[("dedicated", None), ("work", 7)], attached="work")
+    d.dedicated_target_id = "dedicated"
+
+    asyncio.run(d.handle({"meta": "tabs_sweep", "pid": os.getpid()}))
+
+    assert d.cdp.closed == ["dedicated"]
+    assert d.dedicated_target_id is None
+
+
+def test_trim_closes_the_clients_least_recently_used_tabs_only():
+    me, other = os.getpid(), os.getppid()  # other: a live, concurrent client
+    d = _tabs_daemon(
+        ["m1", "m2", "o1", "m3", "m4", "m5"],
+        owned=[("m1", me), ("m2", me), ("o1", other), ("m3", me), ("m4", me), ("m5", me)],
+        attached="m5",
+    )
+
+    resp = asyncio.run(d.handle({"meta": "tabs_trim", "cap": 3, "target_id": "m5", "pid": me}))
+
+    assert resp == {"closed": ["m1", "m2"]}
+    assert set(d.owned) == {"o1", "m3", "m4", "m5"}
+
+
+def test_trim_never_closes_the_newest_attached_or_kept_tabs():
+    me = os.getpid()
+    d = _tabs_daemon(
+        ["attached", "kept", "newest", "spare"],
+        owned=[("attached", me), ("kept", me), ("newest", me), ("spare", me)],
+        attached="attached",
+    )
+    d.owned["kept"]["keep"] = True
+
+    resp = asyncio.run(d.handle({"meta": "tabs_trim", "cap": 1, "target_id": "newest", "pid": me}))
+
+    assert resp == {"closed": ["spare"]}
+    assert set(d.owned) == {"attached", "kept", "newest"}
+
+
+def test_trim_needs_a_client_pid_and_a_positive_cap():
+    d = _tabs_daemon(["a", "b"], owned=[("a", None), ("b", None)])
+
+    assert asyncio.run(d.handle({"meta": "tabs_trim", "cap": 1})) == {"closed": []}
+    assert asyncio.run(d.handle({"meta": "tabs_trim", "cap": 0, "pid": os.getpid()})) == {"closed": []}
+    assert d.cdp.closed == []
+
+
+def test_attaching_to_an_owned_tab_marks_it_recently_used():
+    d = _tabs_daemon(["a"], owned=[("a", None)])
+
+    asyncio.run(d.handle({"meta": "set_session", "session_id": "s-a", "target_id": "a"}))
+
+    assert d.owned["a"]["used"] > 0.0
+
+
+def test_tab_keep_pins_and_releases_an_owned_tab():
+    d = _tabs_daemon(["a"], owned=[("a", None)])
+
+    assert asyncio.run(d.handle({"meta": "tab_keep", "target_id": "a"})) == {"owned": True}
+    assert d.owned["a"]["keep"] is True
+    asyncio.run(d.handle({"meta": "tab_keep", "target_id": "a", "keep": False}))
+    assert d.owned["a"]["keep"] is False
+    assert asyncio.run(d.handle({"meta": "tab_keep", "target_id": "user-tab"})) == {"owned": False}
+
+
+def test_tabs_owned_lists_only_live_harness_tabs():
+    d = _tabs_daemon(["user-tab", "a"], owned=[("a", None), ("gone", None)], attached="a")
+
+    resp = asyncio.run(d.handle({"meta": "tabs_owned"}))
+
+    assert resp == {"tabs": [
+        {"targetId": "a", "url": "https://example.com/", "title": "a", "keep": False, "attached": True},
+    ]}
+
+
+def test_pid_alive():
+    assert daemon._pid_alive(os.getpid()) is True
+    assert daemon._pid_alive(_DEAD_PID) is False
+
+
+def test_trim_closes_tabs_left_by_clients_that_exited():
+    """The previous run's leftover tab goes as soon as this run opens its own."""
+    me = os.getpid()
+    d = _tabs_daemon(
+        ["prev-run", "daemon-made", "live-other", "newest"],
+        owned=[("prev-run", _DEAD_PID), ("daemon-made", None), ("live-other", os.getppid()), ("newest", me)],
+        attached="newest",
+    )
+
+    resp = asyncio.run(d.handle({"meta": "tabs_trim", "cap": 3, "target_id": "newest", "pid": me}))
+
+    assert resp == {"closed": ["prev-run"]}
+    assert set(d.owned) == {"daemon-made", "live-other", "newest"}
+
+
+def test_first_client_to_drive_a_daemon_made_tab_owns_it():
+    d = _tabs_daemon(["dedicated"], owned=[("dedicated", None)], attached="dedicated")
+    d.session = "s-dedicated"
+
+    asyncio.run(d.handle({"method": "Target.getTargets", "params": {}, "pid": 11}))
+    assert d.owned["dedicated"]["pid"] is None  # browser-level call, not driving the tab
+    asyncio.run(d.handle({"method": "Page.navigate", "params": {"url": "x"}, "session_id": "s-other", "pid": 11}))
+    assert d.owned["dedicated"]["pid"] is None  # explicit session: some other target
+    asyncio.run(d.handle({"method": "Page.navigate", "params": {"url": "x"}, "pid": 11}))
+    assert d.owned["dedicated"]["pid"] == 11
+    asyncio.run(d.handle({"method": "Page.navigate", "params": {"url": "y"}, "pid": 22}))
+    assert d.owned["dedicated"]["pid"] == 11  # first driver keeps it
+
+
+def test_two_runs_ending_together_do_not_wait_on_each_other():
+    """Each final sweep marks its run done, so the second one to arrive sweeps."""
+    first, second = os.getpid(), os.getppid()  # both alive, both mid-sweep
+    d = _tabs_daemon(["a", "b"], owned=[("a", first), ("b", second)], attached="b")
+    d.clients[second] = daemon.time.monotonic()
+
+    r1 = asyncio.run(d.handle({"meta": "tabs_sweep", "final": True, "pid": first}))
+    r2 = asyncio.run(d.handle({"meta": "tabs_sweep", "final": True, "pid": second}))
+
+    assert r1["closed"] == [] and "still running" in r1["skipped"]
+    assert r2 == {"closed": ["a"], "kept": "b"}
+    assert d.clients == {}
+
+
+def test_a_tab_opened_during_the_snapshot_is_not_forgotten():
+    d = _tabs_daemon(["old"], owned=[("old", None)])
+    d.owned["fresh"] = {"pid": 5, "used": daemon.time.monotonic() + 60, "keep": False}
+
+    asyncio.run(d._live_pages())
+
+    assert set(d.owned) == {"old", "fresh"}
